@@ -53,7 +53,12 @@ model: {
   cross_view_loss_weight: 0.1,   # Weight for consistency loss
   add_diagonal_views: False,     # Add 4 diagonal views (7 total)
   use_depth_aware: False,        # Use depth-aware projection
-  mask_temperature: 1.0}         # Temperature for masking distribution
+  mask_temperature: 1.0,         # Temperature for masking distribution
+  # Visibility-aware options (affects 2D reconstruction targets)
+  use_visibility_aware: True,    # Use visibility-aware targets
+  target_mode: 'weighted_concat', # Options: concat, weighted_concat, weighted_mean, best_view
+  visibility_depth_threshold: 0.02,  # Depth threshold for visibility estimation
+  visibility_loss_threshold: 0.3}    # Minimum visibility for loss contribution
 
 npoints: 2048
 total_bs: 64

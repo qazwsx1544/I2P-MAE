@@ -7,10 +7,18 @@ Key improvements over original I2P-MAE:
 3. Depth-Aware Projection (optional) - preserves depth information
 4. Additional Diagonal Views (optional) - more viewpoints
 5. View Attention Pooling - improved feature aggregation
+6. Visibility-Aware Training Targets - reliable 2D semantic targets
+
+The key insight is that multi-view encoding affects BOTH:
+- Masking guidance (which points to mask)
+- 2D reconstruction targets (what features to reconstruct)
+
+For 2D reconstruction: F_vis^{3D} = Concat{I2P(F_i^{2D}, P_vis^T)}_{i=1}^3
+Points occluded in some views should not use those views' features as targets.
 
 Usage:
     model = I2P_MAE_Enhanced(config)
-    loss_3d, loss_2d, loss_cv = model(pts)  # loss_cv is cross-view consistency
+    loss_3d, loss_2d, loss_cv = model(pts)
 
 Author: Enhanced based on original I2P-MAE
 """
@@ -30,7 +38,11 @@ from .multiview_enhanced import (
     AdaptiveViewFusion,
     CrossViewConsistencyLoss,
     DepthAwareProjection,
-    ViewAttentionPooling
+    ViewAttentionPooling,
+    VisibilityEstimator,
+    VisibilityAwareTargetConstructor,
+    VisibilityAwareLoss,
+    MultiViewFeatureQualityEstimator
 )
 import clip_attn as clip
 
@@ -224,6 +236,9 @@ class I2P_MAE_Enhanced(nn.Module):
         - add_diagonal_views: bool (default False)
         - use_depth_aware: bool (default False)
         - mask_temperature: float (default 1.0)
+        - use_visibility_aware: bool (default True) - NEW
+        - target_mode: str (default 'weighted_concat') - NEW
+            Options: 'concat', 'weighted_concat', 'weighted_mean', 'best_view'
     """
 
     def __init__(self, config):
@@ -238,6 +253,10 @@ class I2P_MAE_Enhanced(nn.Module):
         self.add_diagonal_views = getattr(config, 'add_diagonal_views', False)
         self.use_depth_aware = getattr(config, 'use_depth_aware', False)
         self.mask_temperature = getattr(config, 'mask_temperature', 1.0)
+
+        # Visibility-aware options (NEW) - affects 2D reconstruction targets
+        self.use_visibility_aware = getattr(config, 'use_visibility_aware', True)
+        self.target_mode = getattr(config, 'target_mode', 'weighted_concat')
 
         # Calculate number of views
         self.num_views = 3  # Base orthogonal views
@@ -332,6 +351,26 @@ class I2P_MAE_Enhanced(nn.Module):
 
         if self.use_cross_view_loss:
             self.cross_view_loss = CrossViewConsistencyLoss()
+
+        # Visibility-aware components (NEW)
+        # These affect how we construct 2D reconstruction targets
+        if self.use_visibility_aware:
+            self.visibility_estimator = VisibilityEstimator(
+                img_size=224,
+                depth_threshold=getattr(config, 'visibility_depth_threshold', 0.02)
+            )
+            self.target_constructor = VisibilityAwareTargetConstructor(
+                num_views=self.num_views,
+                feat_dim=self.feat_dim_2d,
+                target_mode=self.target_mode
+            )
+            self.visibility_loss = VisibilityAwareLoss(
+                visibility_threshold=getattr(config, 'visibility_loss_threshold', 0.3)
+            )
+            self.quality_estimator = MultiViewFeatureQualityEstimator(
+                feat_dim=self.feat_dim_2d,
+                num_views=self.num_views
+            )
 
         # Diagonal view rotations (45 degrees)
         if self.add_diagonal_views:
@@ -579,7 +618,7 @@ class I2P_MAE_Enhanced(nn.Module):
         gt_3d = neighborhoods[-2][masks[-2]].reshape(L, -1, 3)
         loss_3d = self.loss_3d(rec_3d, gt_3d)
 
-        # 2D-semantic Reconstruction (with all views)
+        # 2D-semantic Reconstruction (with visibility-aware targets)
         x_rec_vis = x_full[~masks[-2]].reshape(-1, C)
         L, _ = x_rec_vis.shape
 
@@ -591,17 +630,74 @@ class I2P_MAE_Enhanced(nn.Module):
         rebuild_xyz_flat = rebuild_xyz.reshape(B, N * K, 3)
         rebuild_view_pts = self.get_all_view_transforms(rebuild_xyz_flat)
 
+        # Back-project CLIP features for each view
         clip_feats_all = []
         for i, (view_pc, view_feat, proj_info) in enumerate(
             zip(rebuild_view_pts, view_feats, all_proj_info)
         ):
             pc_min, grid_size, offsets = proj_info
             clip_feat = self.I2P(view_pc, view_feat, pc_min, grid_size, offsets)
-            clip_feat = clip_feat.reshape(B, N, K, -1)[~masks[-2]].reshape(L, -1, self.feat_dim_2d)
             clip_feats_all.append(clip_feat)
 
-        gt_2d = torch.cat(clip_feats_all, dim=-1)
-        loss_2d = self.loss_2d(rec_2d, gt_2d)
+        # Visibility-aware target construction (NEW)
+        if self.use_visibility_aware:
+            # Estimate visibility for each point in each view
+            _, visibility_mask = self.visibility_estimator(rebuild_xyz_flat, rebuild_view_pts)
+            # visibility_mask: [B, N*K, num_views]
+
+            # Reshape clip features for target constructor
+            # clip_feats_all: list of [B, N*K, C]
+            clip_feats_reshaped = [f.reshape(B, N, K, -1) for f in clip_feats_all]
+            visibility_reshaped = visibility_mask.reshape(B, N, K, -1)
+
+            # Get clip features for visible points only
+            clip_feats_vis = [f[~masks[-2]].reshape(L, K, -1) for f in clip_feats_reshaped]
+            visibility_vis = visibility_reshaped[~masks[-2]].reshape(L, K, self.num_views)
+
+            # Compute quality scores (combines visibility and feature consistency)
+            quality_scores = self.quality_estimator(
+                [f.reshape(L * K, -1).unsqueeze(0) for f in clip_feats_vis],
+                visibility_vis.reshape(1, L * K, -1),
+                rebuild_xyz_flat[~masks[-2].unsqueeze(-1).expand(-1, -1, K).reshape(B, -1)].reshape(1, L * K, 3)
+            ).reshape(L, K, self.num_views)
+
+            # Construct visibility-weighted targets
+            # For each point in each neighborhood, weight view features by visibility
+            gt_2d_weighted = []
+            for k in range(K):
+                point_feats = [f[:, k, :] for f in clip_feats_vis]  # List of [L, C]
+                point_vis = quality_scores[:, k, :]  # [L, num_views]
+                gt_k, _ = self.target_constructor(
+                    [f.unsqueeze(1) for f in point_feats],  # List of [L, 1, C]
+                    point_vis.unsqueeze(1),  # [L, 1, num_views]
+                    return_weights=True
+                )
+                gt_2d_weighted.append(gt_k.squeeze(1))  # [L, C*num_views] or [L, C]
+
+            gt_2d = torch.stack(gt_2d_weighted, dim=1)  # [L, K, target_dim]
+            gt_2d = gt_2d.reshape(L, -1)  # [L, K * target_dim]
+
+            # Adjust rec_2d shape if target_mode is 'weighted_mean' or 'best_view'
+            if self.target_mode in ['weighted_mean', 'best_view']:
+                # These modes output C instead of num_views*C
+                # We need a different reconstruction head or reshape
+                rec_2d = rec_2d.reshape(L, K, self.num_views, self.feat_dim_2d)
+                # Weight by visibility
+                rec_2d = (rec_2d * quality_scores.unsqueeze(-1)).sum(dim=2)  # [L, K, C]
+                rec_2d = rec_2d.reshape(L, -1)  # [L, K*C]
+
+            # Compute visibility-aware loss
+            # Average visibility across views for each point
+            avg_visibility = visibility_vis.mean(dim=-1)  # [L, K]
+            loss_2d = self.visibility_loss(rec_2d, gt_2d, avg_visibility.reshape(-1))
+
+        else:
+            # Original: simple concatenation without visibility weighting
+            clip_feats_reshaped = [f.reshape(B, N, K, -1)[~masks[-2]].reshape(L, -1, self.feat_dim_2d)
+                                   for f in clip_feats_all]
+            gt_2d = torch.cat(clip_feats_reshaped, dim=-1)
+            gt_2d = gt_2d.reshape(L, -1)
+            loss_2d = self.loss_2d(rec_2d, gt_2d)
 
         # Return losses (including optional cross-view consistency loss)
         if self.use_cross_view_loss:

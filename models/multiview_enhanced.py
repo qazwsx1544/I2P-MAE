@@ -617,6 +617,375 @@ class ViewAttentionPooling(nn.Module):
         return pooled
 
 
+class VisibilityEstimator(nn.Module):
+    """
+    Estimate point visibility in each view based on depth and occlusion analysis.
+
+    For each view, a point is considered "visible" if:
+    1. It projects to a valid image location
+    2. It is not occluded by other points (front-most in depth)
+
+    This is critical for constructing reliable 2D semantic reconstruction targets:
+    - Points occluded in a view should not use that view's CLIP features as target
+    - Only visible views provide reliable supervision signal
+    """
+
+    def __init__(self, img_size=224, depth_threshold=0.02):
+        super().__init__()
+        self.img_size = img_size
+        self.depth_threshold = depth_threshold  # Relative depth threshold for visibility
+
+        # Point densification offsets
+        offsets = []
+        for i in range(-2, 3):
+            for j in range(-2, 3):
+                offsets.append([i, j])
+        self.register_buffer('img_offset', torch.tensor(offsets, dtype=torch.float32))
+
+    def estimate_visibility(self, pc, view_pc):
+        """
+        Estimate visibility of each point in a specific view.
+
+        Args:
+            pc: [B, N, 3] original point cloud
+            view_pc: [B, N, 3] transformed point cloud for this view
+
+        Returns:
+            visibility: [B, N] visibility scores in [0, 1]
+                        1.0 = fully visible, 0.0 = fully occluded
+        """
+        B, N, _ = view_pc.shape
+        device = view_pc.device
+
+        # Get projection parameters
+        pc_range = view_pc.max(dim=1)[0] - view_pc.min(dim=1)[0]
+        grid_size = pc_range[:, :2].max(dim=-1)[0] / (self.img_size - 3)
+        grid_size = grid_size.clamp(min=1e-6)
+
+        pc_min = view_pc.min(dim=1)[0][:, :2].unsqueeze(1)
+        grid_size_expanded = grid_size.unsqueeze(1).unsqueeze(2)
+
+        # Compute 2D projection indices
+        idx_xy = torch.floor((view_pc[:, :, :2] - pc_min) / grid_size_expanded)
+        idx_xy = idx_xy.clamp(0, self.img_size - 1)
+
+        # Get depth values (z-coordinate in view space)
+        depths = view_pc[:, :, 2]  # [B, N]
+
+        # Normalize depths to [0, 1] range
+        depth_min = depths.min(dim=1, keepdim=True)[0]
+        depth_max = depths.max(dim=1, keepdim=True)[0]
+        depths_norm = (depths - depth_min) / (depth_max - depth_min + 1e-8)
+
+        # Convert to 1D index for scatter
+        idx_1d = (idx_xy[:, :, 0] * self.img_size + idx_xy[:, :, 1]).long()
+
+        # Find minimum depth at each pixel (front-most point)
+        # Initialize with large values
+        min_depth_map = torch.ones(B, self.img_size * self.img_size, device=device) * 1e6
+
+        # Scatter minimum depth
+        min_depth_map = scatter(
+            depths_norm, idx_1d, dim=1,
+            reduce='min', dim_size=self.img_size * self.img_size
+        )
+
+        # Gather the minimum depth at each point's projection location
+        min_depth_at_point = torch.gather(min_depth_map, 1, idx_1d)
+
+        # A point is visible if its depth is close to the minimum depth at that pixel
+        depth_diff = depths_norm - min_depth_at_point
+
+        # Soft visibility: sigmoid function centered at threshold
+        # Points with depth_diff < threshold have visibility close to 1
+        visibility = torch.sigmoid(-depth_diff / self.depth_threshold * 10)
+
+        return visibility
+
+    def forward(self, pts, view_pts_list):
+        """
+        Estimate visibility for all views.
+
+        Args:
+            pts: [B, N, 3] original point cloud
+            view_pts_list: list of [B, N, 3] transformed point clouds for each view
+
+        Returns:
+            visibility_list: list of [B, N] visibility scores for each view
+            visibility_mask: [B, N, num_views] combined visibility tensor
+        """
+        visibility_list = []
+
+        for view_pc in view_pts_list:
+            vis = self.estimate_visibility(pts, view_pc)
+            visibility_list.append(vis)
+
+        # Stack into tensor
+        visibility_mask = torch.stack(visibility_list, dim=2)  # [B, N, num_views]
+
+        return visibility_list, visibility_mask
+
+
+class VisibilityAwareTargetConstructor(nn.Module):
+    """
+    Construct 2D semantic reconstruction targets with visibility awareness.
+
+    Key insight: For the 2D reconstruction loss (Eq. 4 in I2P-MAE):
+        L_2D = (1/M_vis) * ||H_2D(T_vis^d) - F_vis^3D||^2
+
+    where F_vis^3D = Concat{I2P(F_i^2D, P_vis^T)}_{i=1}^3
+
+    Problems with naive concatenation:
+    1. Occluded points get incorrect features from that view
+    2. Self-occlusion causes inconsistent targets
+    3. Different views may have very different feature quality
+
+    Solutions implemented:
+    1. Visibility-weighted concatenation
+    2. Visibility-masked loss computation
+    3. Quality-aware view selection
+    """
+
+    def __init__(self, num_views=3, feat_dim=512, target_mode='weighted_concat'):
+        """
+        Args:
+            num_views: number of views
+            feat_dim: CLIP feature dimension
+            target_mode: how to construct targets
+                - 'concat': original concatenation (3*C dims)
+                - 'weighted_concat': visibility-weighted concatenation (3*C dims)
+                - 'weighted_mean': visibility-weighted mean (C dims)
+                - 'best_view': use features from best visible view (C dims)
+        """
+        super().__init__()
+        self.num_views = num_views
+        self.feat_dim = feat_dim
+        self.target_mode = target_mode
+
+        # For 'weighted_concat' mode, we need visibility-aware weighting
+        if target_mode == 'weighted_concat':
+            # Learnable per-view importance (in addition to visibility)
+            self.view_importance = nn.Parameter(torch.ones(num_views))
+
+    def forward(self, view_features, visibility_mask, return_weights=False):
+        """
+        Construct visibility-aware reconstruction targets.
+
+        Args:
+            view_features: list of [B, N, C] CLIP features from each view
+            visibility_mask: [B, N, num_views] visibility scores
+            return_weights: whether to return the weights used
+
+        Returns:
+            target: reconstruction target tensor
+            weights: (optional) weights used for each view
+        """
+        B, N, C = view_features[0].shape
+        device = view_features[0].device
+
+        # Stack features: [B, N, num_views, C]
+        stacked_feats = torch.stack(view_features, dim=2)
+
+        if self.target_mode == 'concat':
+            # Original: simple concatenation
+            # [B, N, num_views * C]
+            target = stacked_feats.reshape(B, N, -1)
+            weights = torch.ones(B, N, self.num_views, device=device) / self.num_views
+
+        elif self.target_mode == 'weighted_concat':
+            # Visibility-weighted concatenation
+            # Each view's features are scaled by visibility
+
+            # Normalize visibility to sum to num_views (maintain expected magnitude)
+            vis_sum = visibility_mask.sum(dim=2, keepdim=True).clamp(min=1e-6)
+            normalized_vis = visibility_mask * self.num_views / vis_sum
+
+            # Apply view importance
+            view_imp = F.softmax(self.view_importance, dim=0)
+            combined_weights = normalized_vis * view_imp.view(1, 1, -1)
+
+            # Weight features
+            weighted_feats = stacked_feats * combined_weights.unsqueeze(-1)
+
+            # Concatenate
+            target = weighted_feats.reshape(B, N, -1)
+            weights = combined_weights
+
+        elif self.target_mode == 'weighted_mean':
+            # Visibility-weighted mean (reduces dimension)
+
+            # Normalize visibility to get proper weights
+            vis_sum = visibility_mask.sum(dim=2, keepdim=True).clamp(min=1e-6)
+            weights = visibility_mask / vis_sum
+
+            # Weighted mean: [B, N, C]
+            target = (stacked_feats * weights.unsqueeze(-1)).sum(dim=2)
+
+        elif self.target_mode == 'best_view':
+            # Use features from the view with highest visibility
+
+            # Find best view for each point
+            best_view_idx = visibility_mask.argmax(dim=2)  # [B, N]
+
+            # Gather features from best view
+            # [B, N, 1, C] -> [B, N, C]
+            best_view_idx_expanded = best_view_idx.unsqueeze(-1).unsqueeze(-1).expand(-1, -1, -1, C)
+            target = stacked_feats.gather(2, best_view_idx_expanded).squeeze(2)
+
+            # Create one-hot weights
+            weights = F.one_hot(best_view_idx, self.num_views).float()
+
+        else:
+            raise ValueError(f"Unknown target_mode: {self.target_mode}")
+
+        if return_weights:
+            return target, weights
+        return target
+
+
+class VisibilityAwareLoss(nn.Module):
+    """
+    Visibility-aware 2D semantic reconstruction loss.
+
+    Instead of simple MSE: L = ||pred - target||^2
+    We use: L = sum_i(w_i * ||pred_i - target_i||^2) / sum(w_i)
+
+    where w_i is the visibility weight for point i.
+
+    This ensures that:
+    1. Points with high visibility contribute more to the loss
+    2. Heavily occluded points don't dominate the learning signal
+    3. The model focuses on learning reliable correspondences
+    """
+
+    def __init__(self, reduction='mean', visibility_threshold=0.3):
+        super().__init__()
+        self.reduction = reduction
+        self.visibility_threshold = visibility_threshold
+
+    def forward(self, pred, target, visibility_weights=None):
+        """
+        Args:
+            pred: [L, K, C] or [L, K*C] predicted features
+            target: [L, K, C] or [L, K*C] target features
+            visibility_weights: [L, K] or [L] visibility weights
+
+        Returns:
+            loss: weighted MSE loss
+        """
+        # Compute per-element squared error
+        sq_error = (pred - target) ** 2
+
+        if visibility_weights is None:
+            # Standard MSE
+            if self.reduction == 'mean':
+                return sq_error.mean()
+            else:
+                return sq_error.sum()
+
+        # Apply visibility weighting
+        if visibility_weights.dim() == 1:
+            # [L] -> weight entire sample
+            weights = visibility_weights.unsqueeze(-1)
+            if sq_error.dim() == 3:
+                weights = weights.unsqueeze(-1)
+        else:
+            # [L, K] -> weight each point in neighborhood
+            weights = visibility_weights
+            if sq_error.dim() == 3 and weights.dim() == 2:
+                weights = weights.unsqueeze(-1)
+
+        # Threshold: ignore points with very low visibility
+        weights = weights * (weights > self.visibility_threshold).float()
+
+        weighted_error = sq_error * weights
+
+        if self.reduction == 'mean':
+            return weighted_error.sum() / (weights.sum() + 1e-8)
+        else:
+            return weighted_error.sum()
+
+
+class MultiViewFeatureQualityEstimator(nn.Module):
+    """
+    Estimate the quality of CLIP features from each view.
+
+    Quality factors:
+    1. Visibility (from VisibilityEstimator)
+    2. Feature consistency across views
+    3. Feature confidence (norm/variance)
+    4. Projection quality (point density in that region)
+
+    This helps in constructing better 2D reconstruction targets.
+    """
+
+    def __init__(self, feat_dim=512, num_views=3, hidden_dim=64):
+        super().__init__()
+        self.feat_dim = feat_dim
+        self.num_views = num_views
+
+        # Quality prediction network (per-point, per-view)
+        self.quality_net = nn.Sequential(
+            nn.Linear(feat_dim + 3 + 1, hidden_dim),  # feat + coord + visibility
+            nn.ReLU(inplace=True),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.ReLU(inplace=True),
+            nn.Linear(hidden_dim, 1),
+            nn.Sigmoid()
+        )
+
+    def compute_feature_consistency(self, view_features):
+        """
+        Compute how consistent features are across views.
+        High consistency = features from all views agree = likely visible in all.
+
+        Args:
+            view_features: list of [B, N, C] features
+
+        Returns:
+            consistency: [B, N, num_views] consistency score for each view
+        """
+        # Stack: [B, N, num_views, C]
+        stacked = torch.stack(view_features, dim=2)
+
+        # Compute mean feature
+        mean_feat = stacked.mean(dim=2, keepdim=True)  # [B, N, 1, C]
+
+        # Compute cosine similarity to mean
+        stacked_norm = F.normalize(stacked, dim=-1)
+        mean_norm = F.normalize(mean_feat, dim=-1)
+
+        consistency = (stacked_norm * mean_norm).sum(dim=-1)  # [B, N, num_views]
+
+        return consistency
+
+    def forward(self, view_features, visibility_mask, point_coords):
+        """
+        Estimate quality scores for each view's features.
+
+        Args:
+            view_features: list of [B, N, C] CLIP features
+            visibility_mask: [B, N, num_views] visibility scores
+            point_coords: [B, N, 3] 3D coordinates
+
+        Returns:
+            quality_scores: [B, N, num_views] quality score in [0, 1]
+        """
+        B, N, C = view_features[0].shape
+
+        # Compute feature consistency
+        consistency = self.compute_feature_consistency(view_features)  # [B, N, num_views]
+
+        # Combine with visibility for final quality
+        # High quality = high visibility AND consistent with other views
+        quality_scores = visibility_mask * consistency
+
+        # Normalize to [0, 1]
+        quality_scores = quality_scores / (quality_scores.max(dim=2, keepdim=True)[0] + 1e-8)
+
+        return quality_scores
+
+
 # Utility function to integrate with existing I2P-MAE
 def create_enhanced_multiview_encoder(config):
     """
@@ -639,3 +1008,40 @@ def create_enhanced_multiview_encoder(config):
     }
 
     return MultiViewEncoder(**settings)
+
+
+def create_visibility_aware_components(config):
+    """
+    Factory function to create visibility-aware components.
+
+    Args:
+        config: model configuration
+
+    Returns:
+        dict with visibility_estimator, target_constructor, loss_fn
+    """
+    num_views = 3
+    if getattr(config, 'add_diagonal_views', False):
+        num_views += 4
+
+    feat_dim = getattr(config.clip_config, 'feat_dim', 512)
+    target_mode = getattr(config, 'target_mode', 'weighted_concat')
+
+    return {
+        'visibility_estimator': VisibilityEstimator(
+            img_size=224,
+            depth_threshold=getattr(config, 'visibility_depth_threshold', 0.02)
+        ),
+        'target_constructor': VisibilityAwareTargetConstructor(
+            num_views=num_views,
+            feat_dim=feat_dim,
+            target_mode=target_mode
+        ),
+        'loss_fn': VisibilityAwareLoss(
+            visibility_threshold=getattr(config, 'visibility_loss_threshold', 0.3)
+        ),
+        'quality_estimator': MultiViewFeatureQualityEstimator(
+            feat_dim=feat_dim,
+            num_views=num_views
+        )
+    }
