@@ -263,6 +263,7 @@ class I2P_MAE(nn.Module):
 
         # multi-view projection via 3D voxelization (ref: Point Transformer series)
         self.voxel_res = getattr(config, 'voxel_res', 64)
+        self.voxel_dilation = getattr(config, 'voxel_dilation', 1)  # hole filling kernel radius
         self.register_buffer('img_mean', torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1), persistent=False)
         self.register_buffer('img_std', torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1), persistent=False)
         self.img_size = 224
@@ -274,6 +275,32 @@ class I2P_MAE(nn.Module):
         # 2D pre-trained models, clip by default
         self.clip_model, _ = clip.load(config.clip_config.visual_encoder)
         self.clip_model.eval()
+
+    def _fill_projection_holes(self, img_2d):
+        """用非零邻域均值填充投影中的空洞像素。
+
+        原始方法使用 5×5 点膨胀填充间隙，这里改为在 V×V 分辨率上
+        用占用率加权的邻域均值填充空像素，计算量更小。
+        """
+        if self.voxel_dilation <= 0:
+            return img_2d
+
+        k = 2 * self.voxel_dilation + 1  # kernel size: dilation=1 → 3×3
+        p = self.voxel_dilation
+
+        occ = (img_2d != 0).float()       # B, V, V
+        img_4d = img_2d.unsqueeze(1)       # B, 1, V, V
+        occ_4d = occ.unsqueeze(1)          # B, 1, V, V
+
+        # 只对非零像素求和 / 计数
+        kernel = torch.ones(1, 1, k, k, device=img_2d.device)
+        value_sum = F.conv2d(img_4d, kernel, padding=p)   # 邻域内所有值之和
+        count_sum = F.conv2d(occ_4d, kernel, padding=p)   # 邻域内非零像素数量
+        avg_fill = value_sum / count_sum.clamp(min=1)      # 非零邻域均值
+
+        # 有值的像素保持不变，空洞用邻域均值填充
+        filled = torch.where(occ_4d > 0, img_4d, avg_fill)
+        return filled.squeeze(1)
 
     ''' 3D Voxelization + Multi-axis Projection (ref: Point Transformer series) '''
     def voxel_proj2img(self, pc):
@@ -324,6 +351,12 @@ class I2P_MAE(nn.Module):
         img_zx = torch.nan_to_num(img_zx, nan=0.0, posinf=1.0, neginf=0.0)
         img_yz = torch.nan_to_num(img_yz, nan=0.0, posinf=1.0, neginf=0.0)
 
+        # Hole filling: 用非零邻域均值填充空洞（替代原 5×5 点膨胀）
+        pre_fill_nonzero = (img_xy != 0).float().mean().item() if self.training and self._voxel_log_steps < self._voxel_log_max else 0
+        img_xy = self._fill_projection_holes(img_xy)
+        img_zx = self._fill_projection_holes(img_zx)
+        img_yz = self._fill_projection_holes(img_yz)
+
         # Expand to 3 channels, upsample to 224×224, sigmoid + ImageNet normalize
         imgs = []
         for img_2d in [img_xy, img_zx, img_yz]:
@@ -337,13 +370,15 @@ class I2P_MAE(nn.Module):
         if self.training and self._voxel_log_steps < self._voxel_log_max:
             self._voxel_log_steps += 1
             occupancy = flat_idx[0].unique().numel() / (V ** 3) * 100
+            post_fill_nonzero = (img_xy != 0).float().mean().item()
             stats = {
                 'voxel_size': voxel_size.mean().item(),
                 'occupancy%': f'{occupancy:.2f}',
+                'img_xy_pre_fill%': f'{pre_fill_nonzero * 100:.2f}',
+                'img_xy_post_fill%': f'{post_fill_nonzero * 100:.2f}',
                 'img_xy_mean': f'{img_xy.mean().item():.4f}',
                 'img_zx_mean': f'{img_zx.mean().item():.4f}',
                 'img_yz_mean': f'{img_yz.mean().item():.4f}',
-                'img_xy_nonzero%': f'{(img_xy != 0).float().mean().item() * 100:.2f}',
             }
             print_log(f'[VoxelMonitor] step {self._voxel_log_steps}: {stats}', logger='I2P-MAE')
             if occupancy < 0.1 or occupancy > 50:

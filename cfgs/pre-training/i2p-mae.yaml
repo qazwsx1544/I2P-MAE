@@ -30,6 +30,7 @@ model: {
   NAME: I2P_MAE,
   mask_ratio: 0.8,
   voxel_res: 64,
+  voxel_dilation: 1,  # 空洞填充半径，kernel=2r+1，0 表示不填充
   # tokenizers
   group_sizes: [16, 8, 8], 
   num_groups: [512, 256, 64],
