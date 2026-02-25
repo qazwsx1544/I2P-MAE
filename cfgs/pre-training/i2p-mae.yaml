@@ -29,6 +29,7 @@ dataset: {
 model: {
   NAME: I2P_MAE,
   mask_ratio: 0.8,
+  voxel_res: 64,
   # tokenizers
   group_sizes: [16, 8, 8], 
   num_groups: [512, 256, 64],

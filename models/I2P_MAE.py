@@ -261,105 +261,140 @@ class I2P_MAE(nn.Module):
         self.rec_head_2d = nn.Conv1d(self.decoder_dims[-1], self.feat_dim_2d * self.group_sizes[1] * 3, 1)
         self.loss_2d = nn.MSELoss()
 
-        # multi-view projection
-        self.img_mean = torch.Tensor([0.485, 0.456, 0.406])
-        self.img_std = torch.Tensor([0.229, 0.224, 0.225])
+        # multi-view projection via 3D voxelization (ref: Point Transformer series)
+        self.voxel_res = getattr(config, 'voxel_res', 64)
+        self.register_buffer('img_mean', torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1), persistent=False)
+        self.register_buffer('img_std', torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1), persistent=False)
         self.img_size = 224
-        self.img_offset = torch.Tensor([[-2, -2], [-2, -1], [-2, 0], [-2, 1], [-2, 2], 
-                                        [-1, -2], [-1, -1], [-1, 0], [-1, 1], [-1, 2], 
-                                        [0, -2], [0, -1], [0, 0], [0, 1], [0, 2],
-                                        [1, -2], [1, -1], [1, 0], [1, 1], [1, 2],
-                                        [2, -2], [2, -1], [2, 0], [2, 1], [2, 2]])
-        self.proj_reduction = 'sum'
+
+        # monitoring counters
+        self._voxel_log_steps = 0
+        self._voxel_log_max = 10
 
         # 2D pre-trained models, clip by default
         self.clip_model, _ = clip.load(config.clip_config.visual_encoder)
         self.clip_model.eval()
 
-    ''' Efficient Projection '''
-    def proj2img(self, pc):
+    ''' 3D Voxelization + Multi-axis Projection (ref: Point Transformer series) '''
+    def voxel_proj2img(self, pc):
         B, N, _ = pc.shape
-        
-        # calculate range
-        pc_range = pc.max(dim=1)[0] - pc.min(dim=1)[0]  # B 3
-        grid_size = pc_range[:, :2].max(dim=-1)[0] / (self.img_size - 3)  # B,
+        V = self.voxel_res
 
-        # Point Index
-        pc_min = pc.min(dim=1)[0][:, :2].unsqueeze(dim=1)
-        grid_size = grid_size.unsqueeze(dim=1).unsqueeze(dim=2)
-        idx_xy = torch.floor((pc[:, :, :2] - pc_min) / grid_size)  # B N 2
-        
-        # Point Densify
-        idx_xy_dense = (idx_xy.unsqueeze(dim=2) + self.img_offset.unsqueeze(dim=0).unsqueeze(dim=0).to(pc.device)).view(idx_xy.size(0), N*25, 2) + 1
-        # B N 1 2 + 1 1 9 2 -> B N 9 2 -> B 9N 2
-        
-        # Object to Image Center
-        idx_xy_dense_center = torch.floor((idx_xy_dense.max(dim=1)[0] + idx_xy_dense.min(dim=1)[0]) / 2).int()
-        offset_x = self.img_size / 2 - idx_xy_dense_center[:, 0: 1] - 1
-        offset_y = self.img_size / 2 - idx_xy_dense_center[:, 1: 2] - 1
-        idx_xy_dense_offset = idx_xy_dense + torch.cat([offset_x, offset_y], dim=1).unsqueeze(dim=1)
+        # PT-style voxel coordinate computation
+        pc_min_3d = pc.min(dim=1, keepdim=True)[0]  # B, 1, 3
+        pc_max_3d = pc.max(dim=1, keepdim=True)[0]  # B, 1, 3
+        pc_range_3d = pc_max_3d - pc_min_3d  # B, 1, 3
 
-        # Expand Point Features
-        f_dense = pc.unsqueeze(dim=2).expand(-1, -1, 25, -1).contiguous().view(pc.size(0), N * 25, 3)[..., 2: 3].repeat(1, 1, 3)
-        
-        idx_zero = idx_xy_dense_offset < 0
-        idx_obj = idx_xy_dense_offset > 223
-        idx_xy_dense_offset = idx_xy_dense_offset + idx_zero.to(torch.int32)
-        idx_xy_dense_offset = idx_xy_dense_offset - idx_obj.to(torch.int32)
+        # Cubic voxel: use max range across all 3 axes
+        voxel_size = pc_range_3d.max(dim=2, keepdim=True)[0] / (V - 1)  # B, 1, 1
+        voxel_size = voxel_size.clamp(min=1e-8)
 
-        # B N 9 C -> B 9N C
-        assert idx_xy_dense_offset.min() >= 0 and idx_xy_dense_offset.max() <= (self.img_size-1), str(idx_xy_dense_offset.min()) + '-' + str(idx_xy_dense_offset.max())
-        
-        # change idx to 1-dim
-        new_idx_xy_dense = idx_xy_dense_offset[:, :, 0] * self.img_size + idx_xy_dense_offset[:, :, 1]
-        
-        # Get Image Features
-        out = scatter(f_dense, new_idx_xy_dense.long(), dim=1, reduce=self.proj_reduction) 
+        # grid_coord = trunc((coord - coord.min()) / voxel_size)
+        voxel_coords = torch.div(pc - pc_min_3d, voxel_size, rounding_mode='trunc').long()  # B, N, 3
 
-        # need to pad 
-        if out.size(1) < self.img_size * self.img_size: 
-            delta = self.img_size * self.img_size - out.size(1) 
-            zero_pad = torch.zeros(out.size(0), delta, out.size(2)).to(out.device) 
-            res = torch.cat([out, zero_pad], dim=1).reshape((out.size(0), self.img_size, self.img_size, out.size(2))) 
-        else: 
-            res = out.reshape((out.size(0), self.img_size, self.img_size, out.size(2))) 
-        
-        # B 224 224 C
-        img = res.permute(0, 3, 1, 2).contiguous()
-        mean_vec = self.img_mean.unsqueeze(dim=0).unsqueeze(dim=2).unsqueeze(dim=3).cuda()  # 1 3 1 1
-        std_vec = self.img_std.unsqueeze(dim=0).unsqueeze(dim=2).unsqueeze(dim=3).cuda()   # 1 3 1 1
-        # Normalize the pic        
-        img = nn.Sigmoid()(img)
-        img_norm = img.sub(mean_vec).div(std_vec)
-        return img_norm, pc_min, grid_size, (offset_x, offset_y)
+        # Center the object in the voxel grid
+        vc_min = voxel_coords.min(dim=1, keepdim=True)[0]  # B, 1, 3
+        vc_max = voxel_coords.max(dim=1, keepdim=True)[0]  # B, 1, 3
+        vc_center = torch.div(vc_min + vc_max, 2, rounding_mode='trunc')  # B, 1, 3
+        offset_3d = V // 2 - vc_center  # B, 1, 3
+        voxel_coords = (voxel_coords + offset_3d).clamp(0, V - 1)
 
-    ''' Image-to-Point Back-projection '''
-    def I2P(self, pc, f, pc_min, grid_size, offsets):
-        B, N, _ = pc.shape
+        # Bound check
+        assert voxel_coords.min() >= 0 and voxel_coords.max() < V, \
+            f"[VoxelMonitor] voxel coord out of [0, {V}): [{voxel_coords.min()}, {voxel_coords.max()}]"
 
-        # Point Index
-        idx_xy = torch.floor((pc[:, :, :2] - pc_min) / grid_size)  # B N 2
-        
-        # Point Densify
-        idx_xy_dense = idx_xy + 1
-        # B N 1 2 + 1 1 9 2 -> B N 9 2 -> B 9N 2
-        
-        # Object to Image Center
-        idx_xy_dense_offset = idx_xy_dense + torch.cat(offsets, dim=1).unsqueeze(dim=1)  # B, N, 2
+        # Scatter to 3D grid: features are (x, y, z)
+        flat_idx = voxel_coords[..., 0] * V * V + voxel_coords[..., 1] * V + voxel_coords[..., 2]  # B, N
+        grid_3d = scatter(pc, flat_idx, dim=1, dim_size=V * V * V, reduce='sum')  # B, V³, 3
+        grid_3d = grid_3d.reshape(B, V, V, V, 3)  # B, X, Y, Z, feat
 
-        # Expand Point Features
-        B, C, H, W = f.shape
-        f_dense = F.interpolate(f, size=(self.img_size, self.img_size), mode='bicubic').reshape(B, C, -1).permute(0, 2, 1)  # B, N, C
+        # Project along 3 axes
+        # XY: sum along Z-axis, z-feature (ch 2) → view looking down Z
+        img_xy = grid_3d[..., 2].sum(dim=3)  # B, V, V
+        # ZX: sum along Y-axis, y-feature (ch 1), transpose → view looking down Y
+        img_zx = grid_3d[..., 1].sum(dim=2).permute(0, 2, 1)  # B, V, V
+        # YZ: sum along X-axis, x-feature (ch 0) → view looking down X
+        img_yz = grid_3d[..., 0].sum(dim=1)  # B, V, V
 
-        # B N 9 C -> B 9N C
-        assert idx_xy_dense_offset.min() >= 0 and idx_xy_dense_offset.max() <= (self.img_size - 1), str(idx_xy_dense_offset.min()) + '-' + str(idx_xy_dense_offset.max())
-        
-        # change idx to 1-dim
-        new_idx_xy_dense = idx_xy_dense_offset[:, :, 0] * self.img_size + idx_xy_dense_offset[:, :, 1]  # B, N
-        
-        # Get Image Features
-        out = torch.gather(f_dense, 1, new_idx_xy_dense.to(dtype=torch.int64).unsqueeze(-1).repeat(1, 1, C))
-        return out      
+        # NaN/Inf safety
+        for name, img in [('XY', img_xy), ('ZX', img_zx), ('YZ', img_yz)]:
+            if torch.isnan(img).any() or torch.isinf(img).any():
+                print_log(f'[VoxelMonitor] ERROR: {name} projection contains NaN/Inf!', logger='I2P-MAE')
+        img_xy = torch.nan_to_num(img_xy, nan=0.0, posinf=1.0, neginf=0.0)
+        img_zx = torch.nan_to_num(img_zx, nan=0.0, posinf=1.0, neginf=0.0)
+        img_yz = torch.nan_to_num(img_yz, nan=0.0, posinf=1.0, neginf=0.0)
+
+        # Expand to 3 channels, upsample to 224×224, sigmoid + ImageNet normalize
+        imgs = []
+        for img_2d in [img_xy, img_zx, img_yz]:
+            img_3ch = img_2d.unsqueeze(1).expand(-1, 3, -1, -1).float()  # B, 3, V, V
+            img_up = F.interpolate(img_3ch, size=self.img_size, mode='bicubic', align_corners=False)
+            img_sig = torch.sigmoid(img_up)
+            img_norm = (img_sig - self.img_mean) / self.img_std
+            imgs.append(img_norm)
+
+        # Monitoring: detailed logging for first N training steps
+        if self.training and self._voxel_log_steps < self._voxel_log_max:
+            self._voxel_log_steps += 1
+            occupancy = flat_idx[0].unique().numel() / (V ** 3) * 100
+            stats = {
+                'voxel_size': voxel_size.mean().item(),
+                'occupancy%': f'{occupancy:.2f}',
+                'img_xy_mean': f'{img_xy.mean().item():.4f}',
+                'img_zx_mean': f'{img_zx.mean().item():.4f}',
+                'img_yz_mean': f'{img_yz.mean().item():.4f}',
+                'img_xy_nonzero%': f'{(img_xy != 0).float().mean().item() * 100:.2f}',
+            }
+            print_log(f'[VoxelMonitor] step {self._voxel_log_steps}: {stats}', logger='I2P-MAE')
+            if occupancy < 0.1 or occupancy > 50:
+                print_log(f'[VoxelMonitor] WARNING: occupancy={occupancy:.2f}%, V={V}', logger='I2P-MAE')
+
+        voxel_meta = {
+            'pc_min_3d': pc_min_3d,   # B, 1, 3
+            'voxel_size': voxel_size,  # B, 1, 1
+            'offset_3d': offset_3d,    # B, 1, 3
+        }
+        return imgs[0], imgs[1], imgs[2], voxel_meta
+
+    ''' Image-to-Point Back-projection via grid_sample '''
+    def I2P(self, query_pts, f, voxel_meta, proj_axes):
+        B, N, _ = query_pts.shape
+        V = self.voxel_res
+
+        pc_min_3d = voxel_meta['pc_min_3d']   # B, 1, 3
+        voxel_size = voxel_meta['voxel_size']  # B, 1, 1
+        offset_3d = voxel_meta['offset_3d']    # B, 1, 3
+
+        # Compute 3D voxel coordinates for query points (PT formula)
+        voxel_coords = torch.div(query_pts - pc_min_3d, voxel_size, rounding_mode='trunc').float()
+        voxel_coords = voxel_coords + offset_3d.float()
+
+        # Select the 2 axes for this projection
+        row_axis, col_axis = proj_axes
+        row_coord = voxel_coords[..., row_axis]  # B, N
+        col_coord = voxel_coords[..., col_axis]  # B, N
+
+        # Normalize to [-1, 1] for grid_sample (align_corners=False)
+        row_norm = 2.0 * (row_coord + 0.5) / V - 1.0
+        col_norm = 2.0 * (col_coord + 0.5) / V - 1.0
+
+        # grid_sample: grid[..., 0] = W (col), grid[..., 1] = H (row)
+        grid = torch.stack([col_norm, row_norm], dim=-1)  # B, N, 2
+        grid = grid.unsqueeze(1)  # B, 1, N, 2
+
+        # Monitoring
+        if grid.abs().max() > 1.5:
+            print_log(f'[VoxelMonitor] WARNING: grid_sample coord out of range: [{grid.min():.4f}, {grid.max():.4f}]', logger='I2P-MAE')
+
+        out = F.grid_sample(f, grid, mode='bicubic', padding_mode='zeros', align_corners=False)  # B, C, 1, N
+        out = out.squeeze(2).permute(0, 2, 1)  # B, N, C
+
+        # NaN safety
+        if torch.isnan(out).any():
+            print_log(f'[VoxelMonitor] ERROR: I2P output contains NaN!', logger='I2P-MAE')
+            out = torch.nan_to_num(out, nan=0.0)
+
+        return out
 
     def forward(self, pts, eval=False, **kwargs):
         # multi-scale representations of point clouds
@@ -383,14 +418,8 @@ class I2P_MAE(nn.Module):
             return x_vis.max(1)[0]
 
         else:
-            ''' Project Point Clouds along 3 Axis '''
-            pts_1 = pts
-            pts_2 = torch.cat((pts[..., 2: 3], pts[..., 0: 2]), dim=-1)
-            pts_3 = torch.cat((pts[..., 1: 3], pts[..., 0: 1]), dim=-1)
-
-            imgs_1, pc_min_1, grid_size_1, offsets_1 = self.proj2img(pts_1)  # b, 3, 224, 224
-            imgs_2, pc_min_2, grid_size_2, offsets_2 = self.proj2img(pts_2)  # b, 3, 224, 224
-            imgs_3, pc_min_3, grid_size_3, offsets_3 = self.proj2img(pts_3)  # b, 3, 224, 224
+            ''' 3D Voxelization + Multi-axis Projection '''
+            imgs_1, imgs_2, imgs_3, voxel_meta = self.voxel_proj2img(pts)
 
             with torch.no_grad():
                 
@@ -412,14 +441,11 @@ class I2P_MAE(nn.Module):
                 img_sals_2 = img_sals[B // 3: B // 3 * 2]
                 img_sals_3 = img_sals[B // 3 * 2: ]
 
-                '''' Spatial Attention Cloud '''            
-                pts_1 = centers[-1]
-                pts_2 = torch.cat((pts_1[..., 2: 3], pts_1[..., 0: 2]), dim=-1)
-                pts_3 = torch.cat((pts_1[..., 1: 3], pts_1[..., 0: 1]), dim=-1)
-                
-                spatial_sals_1 = self.I2P(pts_1, img_sals_1, pc_min_1, grid_size_1, offsets_1).squeeze()  # b, center_num
-                spatial_sals_2 = self.I2P(pts_2, img_sals_2, pc_min_2, grid_size_2, offsets_2).squeeze()  # b, center_num
-                spatial_sals_3 = self.I2P(pts_3, img_sals_3, pc_min_3, grid_size_3, offsets_3).squeeze()  # b, center_num
+                '''' Spatial Attention Cloud '''
+                pts_center = centers[-1]  # B, 64, 3
+                spatial_sals_1 = self.I2P(pts_center, img_sals_1, voxel_meta, proj_axes=(0, 1)).squeeze()
+                spatial_sals_2 = self.I2P(pts_center, img_sals_2, voxel_meta, proj_axes=(2, 0)).squeeze()
+                spatial_sals_3 = self.I2P(pts_center, img_sals_3, voxel_meta, proj_axes=(1, 2)).squeeze()
                 spatial_sals = (spatial_sals_1 + spatial_sals_2 + spatial_sals_3) / 3
 
             x_vis_list, mask_vis_list, masks = self.h_encoder(neighborhoods, centers, idxs, spatial_sals=spatial_sals)
@@ -488,19 +514,22 @@ class I2P_MAE(nn.Module):
         B, N, K, _ = rebuild_xyz.shape
         rebuild_xyz = rebuild_xyz.reshape(B, N * K, 3)
         
-        rebuild_xyz_1 = rebuild_xyz
-        rebuild_xyz_2 = torch.cat((rebuild_xyz[..., 2: 3], rebuild_xyz[..., 0: 2]), dim=-1)
-        rebuild_xyz_3 = torch.cat((rebuild_xyz[..., 1: 3], rebuild_xyz[..., 0: 1]), dim=-1)
-        
-        clip_feats_1 = self.I2P(rebuild_xyz_1, img_feats_1, pc_min_1, grid_size_1, offsets_1)
+        clip_feats_1 = self.I2P(rebuild_xyz, img_feats_1, voxel_meta, proj_axes=(0, 1))
         clip_feats_1 = clip_feats_1.reshape(B, N, K, -1)[~masks[-2]].reshape(L, -1, self.feat_dim_2d)
 
-        clip_feats_2 = self.I2P(rebuild_xyz_2, img_feats_2, pc_min_2, grid_size_2, offsets_2)
+        clip_feats_2 = self.I2P(rebuild_xyz, img_feats_2, voxel_meta, proj_axes=(2, 0))
         clip_feats_2 = clip_feats_2.reshape(B, N, K, -1)[~masks[-2]].reshape(L, -1, self.feat_dim_2d)
 
-        clip_feats_3 = self.I2P(rebuild_xyz_3, img_feats_3, pc_min_3, grid_size_3, offsets_3)
+        clip_feats_3 = self.I2P(rebuild_xyz, img_feats_3, voxel_meta, proj_axes=(1, 2))
         clip_feats_3 = clip_feats_3.reshape(B, N, K, -1)[~masks[-2]].reshape(L, -1, self.feat_dim_2d)
 
         loss_2d = self.loss_2d(rec_2d, torch.cat((clip_feats_1, clip_feats_2, clip_feats_3), dim=-1))
-        
+
+        # Loss monitoring
+        for name, loss_val in [('loss_3d', loss_3d), ('loss_2d', loss_2d)]:
+            if torch.isnan(loss_val) or torch.isinf(loss_val):
+                print_log(f'[VoxelMonitor] CRITICAL: {name} is {loss_val.item()}!', logger='I2P-MAE')
+            elif loss_val.item() > 100:
+                print_log(f'[VoxelMonitor] WARNING: {name} unusually large: {loss_val.item():.4f}', logger='I2P-MAE')
+
         return (loss_3d, loss_2d)
